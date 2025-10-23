@@ -1,0 +1,197 @@
+
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import (roc_auc_score, accuracy_score, precision_score, recall_score,
+                             f1_score, confusion_matrix, classification_report)
+import xgboost as xgb
+import joblib
+import shap
+import matplotlib.pyplot as plt
+
+# ----------------------------
+# 1) Synthetic dataset generator
+# ----------------------------
+def generate_synthetic_telecom_data(n=5000, random_state=42):
+    rng = np.random.RandomState(random_state)
+    df = pd.DataFrame()
+    # customer id
+    df['customerID'] = [f'CID{100000+i}' for i in range(n)]
+    # demographics
+    df['gender'] = rng.choice(['Male', 'Female'], size=n, p=[0.48, 0.52])
+    df['SeniorCitizen'] = rng.choice([0,1], size=n, p=[0.85, 0.15])
+    df['Partner'] = rng.choice(['Yes','No'], size=n, p=[0.45,0.55])
+    df['Dependents'] = rng.choice(['Yes','No'], size=n, p=[0.3,0.7])
+    # services
+    df['PhoneService'] = rng.choice(['Yes','No'], size=n, p=[0.9,0.1])
+    df['MultipleLines'] = rng.choice(['Yes','No','No phone service'], size=n, p=[0.25,0.65,0.1])
+    df['InternetService'] = rng.choice(['DSL','Fiber optic','No'], size=n, p=[0.35,0.45,0.2])
+    df['OnlineSecurity'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.2,0.6,0.2])
+    df['OnlineBackup'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.25,0.55,0.2])
+    df['DeviceProtection'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.2,0.6,0.2])
+    df['TechSupport'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.15,0.65,0.2])
+    df['StreamingTV'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.25,0.55,0.2])
+    df['StreamingMovies'] = rng.choice(['Yes','No','No internet service'], size=n, p=[0.25,0.55,0.2])
+    # contract & billing
+    df['Contract'] = rng.choice(['Month-to-month','One year','Two year'], size=n, p=[0.55,0.25,0.2])
+    df['PaperlessBilling'] = rng.choice(['Yes','No'], size=n, p=[0.6,0.4])
+    df['PaymentMethod'] = rng.choice(['Electronic check','Mailed check','Bank transfer (automatic)','Credit card (automatic)'], size=n)
+    df['MonthlyCharges'] = (rng.uniform(20,120,size=n).round(2))
+    # tenure (in months)
+    # longer tenure reduces churn probability
+    df['tenure'] = rng.exponential(scale=18, size=n).round().astype(int)
+    df['tenure'] = df['tenure'].clip(0,72)
+
+    # base churn probability
+    churn_prob = (0.25
+                  + 0.3*(df['Contract']=='Month-to-month').astype(float)
+                  + 0.2*(df['InternetService']=='Fiber optic').astype(float)
+                  - 0.002*df['tenure']
+                  + 0.15*(df['PaymentMethod']=='Electronic check').astype(float)
+                  + 0.05*(df['SeniorCitizen']==1).astype(float)
+                 )
+    churn_prob = churn_prob.clip(0.02,0.9)
+    df['Churn'] = [ 'Yes' if rng.rand() < p else 'No' for p in churn_prob ]
+
+    # total charges (some customers may have 0 if recent)
+    df['TotalCharges'] = (df['MonthlyCharges'] * df['tenure'] + rng.normal(0,20,size=n)).round(2)
+    df['TotalCharges'] = df['TotalCharges'].clip(lower=0)
+
+    return df
+
+# generate dataset
+data = generate_synthetic_telecom_data(n=8000)
+
+# ----------------------------
+# 2) Quick EDA (prints)
+# ----------------------------
+print('\nDataset shape:', data.shape)
+print('\nChurn distribution:\n', data['Churn'].value_counts(normalize=True))
+print('\nSample columns:\n', list(data.columns)[:10])
+
+# ----------------------------
+# 3) Preprocessing & feature engineering
+# ----------------------------
+FEATURES = [
+    'gender','SeniorCitizen','Partner','Dependents','PhoneService','MultipleLines',
+    'InternetService','OnlineSecurity','OnlineBackup','DeviceProtection','TechSupport',
+    'StreamingTV','StreamingMovies','Contract','PaperlessBilling','PaymentMethod',
+    'MonthlyCharges','TotalCharges','tenure'
+]
+TARGET = 'Churn'
+
+# split
+train_df, test_df = train_test_split(data, test_size=0.2, stratify=data[TARGET], random_state=42)
+
+# numeric and categorical columns
+numeric_features = ['MonthlyCharges','TotalCharges','tenure']
+categorical_features = [c for c in FEATURES if c not in numeric_features]
+
+# preprocessing pipelines
+numeric_transformer = Pipeline(steps=[
+    ('scaler', StandardScaler())
+])
+
+categorical_transformer = Pipeline(steps=[
+    ('onehot', OneHotEncoder(handle_unknown='ignore'))
+])
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('num', numeric_transformer, numeric_features),
+        ('cat', categorical_transformer, categorical_features)
+    ]
+)
+
+# ----------------------------
+# 4) Modeling pipeline with XGBoost
+# ----------------------------
+xgb_clf = xgb.XGBClassifier(
+    objective='binary:logistic',
+    eval_metric='auc',
+    use_label_encoder=False,
+    random_state=42,
+    n_estimators=200,
+    max_depth=5,
+    learning_rate=0.08
+)
+
+pipeline = Pipeline(steps=[('preprocessor', preprocessor), ('classifier', xgb_clf)])
+
+# prepare data
+X_train = train_df[FEATURES]
+y_train = (train_df[TARGET]=='Yes').astype(int)
+X_test = test_df[FEATURES]
+y_test = (test_df[TARGET]=='Yes').astype(int)
+
+# quick fit (for demonstration). For production, use cross-validation/optimize hyperparameters
+pipeline.fit(X_train, y_train)
+
+# ----------------------------
+# 5) Evaluation
+# ----------------------------
+probs = pipeline.predict_proba(X_test)[:,1]
+preds = (probs >= 0.5).astype(int)
+
+print('\nROC-AUC:', roc_auc_score(y_test, probs))
+print('\nAccuracy:', accuracy_score(y_test, preds))
+print('Precision:', precision_score(y_test, preds))
+print('Recall:', recall_score(y_test, preds))
+print('F1:', f1_score(y_test, preds))
+print('\nConfusion matrix:\n', confusion_matrix(y_test, preds))
+print('\nClassification report:\n', classification_report(y_test, preds))
+
+# ----------------------------
+# 6) Save predictions for Power BI
+# ----------------------------
+out_df = test_df[['customerID']].copy()
+out_df['Churn_prob'] = probs
+out_df['Churn_pred'] = preds
+out_df['Churn_actual'] = y_test.values
+out_csv_path = 'churn_predictions_for_powerbi.csv'
+out_df.to_csv(out_csv_path, index=False)
+print(f'\nSaved predictions to {out_csv_path} (import into Power BI).')
+
+# ----------------------------
+# 7) Persist model
+# ----------------------------
+joblib.dump(pipeline, 'churn_xgb_pipeline.joblib')
+print('\nSaved model pipeline to churn_xgb_pipeline.joblib')
+
+# ----------------------------
+# 8) SHAP explainability (sample)
+# ----------------------------
+# Use a small sample to compute SHAP values (fast). This requires shap package.
+try:
+    explainer = shap.Explainer(pipeline.named_steps['classifier'],
+                               pipeline.named_steps['preprocessor'].transform(X_train.sample(200, random_state=1)))
+    sample_X = X_test.sample(200, random_state=2)
+    shap_values = explainer(pipeline.named_steps['preprocessor'].transform(sample_X))
+    # summary_plot (saves to file)
+    plt.figure()
+    shap.summary_plot(shap_values, pipeline.named_steps['preprocessor'].transform(sample_X), show=False)
+    plt.tight_layout()
+    plt.savefig('shap_summary.png', dpi=150)
+    print('\nSaved SHAP summary plot to shap_summary.png')
+except Exception as e:
+    print('\nSHAP explainability failed (is shap installed?). Error:', e)
+
+# ----------------------------
+# 9) Business recommendations (brief)
+# ----------------------------
+"""
+Business recommendations (for final report/dashboard):
+- Identify high-risk customers (Churn_prob > 0.6) and target with retention offers: discounts, personalised
+  communications, or technical support.
+- For customers with month-to-month contracts and electronic check payment (higher churn risk), consider
+  incentives to switch to annual contracts or automatic payments.
+- Use feature importance / SHAP to find top churn drivers (e.g., short tenure, fiber optic, electronic check) and
+  address them: improve onboarding for new customers, review service issues in Fiber networks.
+- Monitor model performance monthly and recalibrate as churn patterns change.
+- Integrate predictions into CRM — include churn_prob, top 3 drivers (from SHAP) for each customer.
+"""
+
+print('\nDone. Review generated files: churn_predictions_for_powerbi.csv, churn_xgb_pipeline.joblib, shap_summary.png (if created).')
